@@ -11,6 +11,8 @@ A single-page tool for laying out cell culture plates (6, 12, 24, 48, 96 or 384 
 
    For Excel, use the `.xlsx`: every label is stored as text, so `1/10`, `0012` or `=1+1` stay exactly as typed. Excel can change the same labels when it opens a CSV (dates, dropped zeros), and CSV labels starting with `=`, `+`, `-` or `@` get a leading `'` so spreadsheets don't run them as formulas.
 
+A short tour opens on the first visit; **Help** reopens it.
+
 Shortcuts: `1`–`9` assign a group, `0` removes it, `Delete` clears wells, `Esc` deselects, `Ctrl+Z` undoes, `Ctrl+Y` redoes, `Ctrl+A` selects all, and arrow keys (with `Shift` to extend) move the selection. On touch screens, tap wells to select or deselect them.
 
 ## Seeding calculator

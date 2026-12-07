@@ -18,12 +18,13 @@ pre{white-space:pre-wrap}
 <script>
 'use strict';
 const STORE = 'plateMap.v1:test';   // the app is loaded with ?store=test, so a real autosave is never touched
-const REAL = 'plateMap.v1';
-const realBefore = localStorage.getItem(REAL), realCalcBefore = localStorage.getItem(REAL + ':calc');
+const REAL = 'plateMap.v1', UI = 'plateMap.ui:test', REAL_UI = 'plateMap.ui';
+const realBefore = localStorage.getItem(REAL), realCalcBefore = localStorage.getItem(REAL + ':calc'), realUiBefore = localStorage.getItem(REAL_UI);
 const out = document.getElementById('out'), frame = document.getElementById('app');
 const tests = [];
 const test = (name, fn) => tests.push({name, fn});
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function until(fn, ms = 8000) { for (const t = Date.now(); !fn() && Date.now() - t < ms;) await sleep(25); }   // PNG rendering is slow in a background tab
 let W, D, PM;   // app window, document, plateMap hook
 
 function assert(cond, msg) { if (!cond) throw new Error(msg || 'assertion failed'); }
@@ -32,14 +33,19 @@ function eq(a, b, msg) {
   if (A !== B) throw new Error(`${msg || 'not equal'}: got ${A}, expected ${B}`);
 }
 
-async function boot(stored) {
+async function boot(stored, ui) {
   localStorage.removeItem(STORE); localStorage.removeItem(STORE + ':calc');
+  localStorage.removeItem(UI);
+  localStorage.setItem(UI, JSON.stringify({help: true, ...ui}));   // tour already seen unless a test says otherwise
   if (stored !== undefined) localStorage.setItem(STORE, typeof stored === 'string' ? stored : JSON.stringify(stored));
   await new Promise(res => { frame.onload = res; frame.src = '../index.html?store=test&t=' + Math.random(); });
   W = frame.contentWindow; D = W.document; PM = W.plateMap;
   W.confirm = () => true;
-  W.__downloads = [];
-  W.HTMLAnchorElement.prototype.click = function () { W.__downloads.push(this.download); };
+  W.__downloads = []; W.__blobs = {}; W.__printed = [];
+  W.print = () => W.__printed.push(D.title);
+  const mk = W.URL.createObjectURL.bind(W.URL);
+  W.URL.createObjectURL = b => { const u = mk(b); W.__blobs[u] = b; return u; };
+  W.HTMLAnchorElement.prototype.click = function () { W.__downloads.push(this.download); W.__blobs[this.download] = W.__blobs[this.href]; };
   assert(PM, 'plateMap hook missing');
 }
 const $ = s => D.querySelector(s);
@@ -309,8 +315,7 @@ test('export buttons trigger downloads with sensible names', async () => {
   await boot();
   type($('#title'), 'Exp');
   for (const x of ['svg', 'csv', 'xlsx', 'json', 'png']) $(`[data-x="${x}"]`).click(), await sleep(20);
-  // PNG rendering is async and slow on software-rendered phones, so wait for it rather than a fixed delay.
-  for (let i = 0; i < 100 && W.__downloads.length < 5; i++) await sleep(50);
+  await until(() => W.__downloads.length === 5);
   eq(W.__downloads.sort(), ['Exp.csv', 'Exp.json', 'Exp.png', 'Exp.svg', 'Exp.xlsx']);
 });
 
@@ -608,9 +613,174 @@ test('Excel export: valid .xlsx, every label kept as text, no formulas or apostr
   const big = new DOMParser().parseFromString((await unzip(PM.xlsx()))['xl/worksheets/sheet1.xml'], 'application/xml');
   eq(big.getElementsByTagName('row').length, 385, '384-well rows');
 });
+/* ---------------- layout, zoom, side panel ---------------- */
+const svgBox = () => $('#plate svg').getBoundingClientRect();
+const natW = () => +$('#plate svg').getAttribute('width');   // the image's natural width in px
+const fitH = () => parseFloat(W.getComputedStyle(D.documentElement).getPropertyValue('--fit-h'));
+test('fit mode: plate and selection bar fit in the window for every plate size', async () => {
+  await boot();
+  for (const n of Object.keys(sizes)) {
+    $(`[data-p="${n}"]`).click();
+    type($('#title'), 'A title'); type($('#notes'), 'line one\nline two\nline three');
+    const h = svgBox().height;
+    assert(h <= fitH() + 1, `${n}: plate ${h.toFixed(0)}px > fit ${fitH()}`);
+    assert(svgBox().width <= $('#plate').clientWidth + 1, `${n}: wider than its box`);
+    assert($('#plate').getBoundingClientRect().bottom + $('#selBar').offsetHeight <= W.innerHeight + 40, n + ': bar pushed off screen');
+  }
+});
+test('fit adapts when the window gets shorter', async () => {
+  await boot();
+  // Browsers only send 'resize' when they draw a frame, which a hidden test tab may never do, so send it too.
+  const resize = async px => { frame.style.height = px; W.dispatchEvent(new W.Event('resize')); await sleep(150); };
+  await resize('700px');
+  const small = fitH(), h = svgBox().height;
+  await resize('1400px');
+  assert(fitH() > small, 'fit height grows with window'); assert(h <= small + 1);
+});
+test('zoom: + and − step through sizes, Fit returns, the choice is remembered', async () => {
+  await boot();
+  $('#zIn').click();
+  assert($('#plate').classList.contains('zoomed')); assert(PM.ui().zoom > 0, 'numeric zoom');
+  const z1 = PM.ui().zoom; $('#zIn').click(); assert(PM.ui().zoom > z1, 'bigger');
+  eq($('#zFit').textContent, Math.round(PM.ui().zoom * 100) + '%');
+  const w = svgBox().width; assert(Math.abs(w - natW() * PM.ui().zoom) < 2, `svg drawn at zoom size: ${w} vs ${natW()} x ${PM.ui().zoom}`);
+  for (let i = 0; i < 10; i++) $('#zIn').click();
+  assert($('#zIn').disabled, '+ disabled at max'); eq(PM.ui().zoom, 3);
+  await boot(undefined, {zoom: 3}); eq(PM.ui().zoom, 3, 'remembered');
+  $('#zFit').click(); eq(PM.ui().zoom, 'fit'); assert(!$('#plate').classList.contains('zoomed'));
+});
+test('zoomed plate scrolls inside its box and drag selection still works', async () => {
+  await boot(undefined, {zoom: 2});
+  const box = $('#plate');
+  assert(box.scrollWidth > box.clientWidth, 'scrolls horizontally');
+  drag('A1', 'B2'); eq(PM.selection(), ['A1', 'A2', 'B1', 'B2']);
+});
+test('bad saved layout settings are ignored', async () => {
+  await boot(undefined, {zoom: 99, side: 'wide'});
+  eq(PM.ui().zoom, 'fit'); eq(PM.ui().side, 300);
+});
+test('side panel: drag to resize within limits, keyboard, double-click reset, remembered', async () => {
+  await boot();
+  const sp = $('#split'), side = () => $('aside').getBoundingClientRect().width;
+  const x0 = sp.getBoundingClientRect().x + 4;
+  sp.dispatchEvent(new W.PointerEvent('pointerdown', {bubbles: true, clientX: x0, clientY: 300, pointerId: 5, button: 0}));
+  sp.dispatchEvent(new W.PointerEvent('pointermove', {bubbles: true, clientX: x0 + 100, clientY: 300, pointerId: 5}));
+  sp.dispatchEvent(new W.PointerEvent('pointerup', {bubbles: true, clientX: x0 + 100, clientY: 300, pointerId: 5}));
+  eq(PM.ui().side, 400); assert(Math.abs(side() - 400) < 2, 'aside is 400px');
+  eq(JSON.parse(localStorage.getItem(UI)).side, 400, 'saved');
+  sp.dispatchEvent(new W.PointerEvent('pointerdown', {bubbles: true, clientX: x0, clientY: 300, pointerId: 6, button: 0}));
+  sp.dispatchEvent(new W.PointerEvent('pointermove', {bubbles: true, clientX: x0 - 900, clientY: 300, pointerId: 6}));
+  sp.dispatchEvent(new W.PointerEvent('pointerup', {bubbles: true, pointerId: 6}));
+  eq(PM.ui().side, 220, 'clamped to minimum');
+  clickWell('A1'); sp.focus(); keyOn(sp, 'ArrowRight'); eq(PM.ui().side, 240); eq(PM.selection(), ['A1'], 'arrow did not move the plate cursor');
+  sp.dispatchEvent(new W.MouseEvent('dblclick', {bubbles: true})); eq(PM.ui().side, 300);
+});
+test('narrow screens stack the panel above the plate and hide the splitter', async () => {
+  await boot();
+  frame.style.width = '360px'; W.dispatchEvent(new W.Event('resize')); await sleep(150);
+  eq(W.getComputedStyle($('#split')).display, 'none');
+  assert($('aside').getBoundingClientRect().bottom <= $('.stage').getBoundingClientRect().top + 1, 'stacked');
+  assert(D.documentElement.scrollWidth <= W.innerWidth + 1, 'no sideways scroll: ' + D.documentElement.scrollWidth);
+  frame.style.width = '1200px'; W.dispatchEvent(new W.Event('resize')); await sleep(150);
+});
+
+/* ---------------- downloads ---------------- */
+test('PNG says 300 dpi inside the file and is a valid PNG', async () => {
+  await boot();
+  const b = new Uint8Array(await (await PM.png()).arrayBuffer());
+  eq([...b.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10], 'signature');
+  eq(String.fromCharCode(...b.slice(37, 41)), 'pHYs', 'pHYs right after IHDR');
+  const v = new DataView(b.buffer, 41, 9);
+  eq(v.getUint32(0), 11811); eq(v.getUint32(4), 11811); eq(v.getUint8(8), 1);
+  const bmp = await createImageBitmap(new Blob([b], {type: 'image/png'}));
+  assert(Math.abs(bmp.width / 300 - natW() / 96) < 0.01, `same physical width as on screen at 96 dpi (${bmp.width}px)`);
+});
+test('each download has the right file type and a clean name', async () => {
+  await boot();
+  type($('#title'), 'My plate');
+  for (const x of ['svg', 'csv', 'xlsx', 'json', 'png']) { $(`[data-x="${x}"]`).click(); await sleep(20); }
+  await until(() => W.__downloads.length === 5);
+  const types = Object.fromEntries(W.__downloads.map(n => [n, W.__blobs[n] && W.__blobs[n].type]));
+  eq(types, {'My_plate.svg': 'image/svg+xml', 'My_plate.csv': 'text/csv;charset=utf-8',
+    'My_plate.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'My_plate.json': 'application/json', 'My_plate.png': 'image/png'});
+});
+test('SVG download contains no script, links or external references', async () => {
+  await boot();
+  assert(PM.open(JSON.stringify({plate: 96, title: '<script>x<\/script> javascript:alert(1)', groups: [{id: 'g', name: 'href="http://x"', color: '#123456'}], wells: {A1: {g: 'g', t: '<a href="x">'}}})));
+  const doc = new DOMParser().parseFromString(PM.svg(), 'image/svg+xml');
+  eq(doc.querySelectorAll('script,a,image,use,foreignObject,style,iframe').length, 0);
+  assert(![...doc.querySelectorAll('*')].some(el => [...el.attributes].some(a => /^on|href$/i.test(a.name))), 'no event or href attributes');
+});
+test('PDF button prints only the map and suggests the plate title as the file name', async () => {
+  await boot();
+  type($('#title'), 'Exp 7');
+  $('[data-x="pdf"]').click();
+  eq(W.__printed, ['Exp_7']);
+  assert($('#print svg'), 'print copy built');
+  W.dispatchEvent(new W.Event('afterprint')); eq(D.title, 'Plate Map', 'title restored');
+});
+test('the page declares a strict content security policy', async () => {
+  await boot();
+  const csp = $('meta[http-equiv="Content-Security-Policy"]').content;
+  for (const d of ["default-src 'none'", "img-src data: blob:", "form-action 'none'", "base-uri 'none'"]) assert(csp.includes(d), d);
+  assert(!/connect-src|https?:/.test(csp), 'no network allowed');
+});
+
+/* ---------------- quick-start tour ---------------- */
+test('a first visit opens the tour once; it is not shown again', async () => {
+  await boot(undefined, {help: false});
+  eq(PM.help(), {open: true, step: 1}, 'opens on first visit');
+  eq(JSON.parse(localStorage.getItem(UI)).help, true, 'remembered as soon as shown, so a reload mid-tour does not repeat it');
+  assert($('#help').matches(':modal'), 'modal, so the page behind is blocked');
+  eq(D.activeElement, $('#hNext'), 'focus on Next');
+  assert($('#hBack').hidden, 'no Back on step 1');
+  for (let i = 2; i <= 4; i++) { $('#hNext').click(); eq(PM.help().step, i); }
+  eq($('#hNext').textContent, 'Get started'); assert($('#hSkip').hidden, 'no Skip on the last step');
+  $('#hNext').click();
+  eq(PM.help().open, false, 'closed');
+  eq(PM.ui().help, true); eq(JSON.parse(localStorage.getItem(UI)).help, true, 'saved');
+  await boot(undefined, {help: true});
+  eq(PM.help().open, false, 'not shown again');
+});
+test('tour: Skip, Esc and clicking outside all close it', async () => {
+  await boot(undefined, {help: false});
+  $('#hSkip').click(); eq(PM.help().open, false, 'Skip'); eq(PM.ui().help, true);
+  await boot(undefined, {help: false});
+  $('#help').close();                                                       // what Esc does natively
+  eq(PM.help().open, false, 'Esc'); eq(PM.ui().help, true);
+  await boot(undefined, {help: false});
+  $('#help').dispatchEvent(new W.MouseEvent('click', {bubbles: true}));
+  eq(PM.help().open, false, 'backdrop click');
+});
+test('tour: Help reopens it at step 1; arrows page it and plate shortcuts are blocked', async () => {
+  await boot();
+  eq(PM.help().open, false, 'not shown once seen');
+  clickWell('A1');
+  $('#helpBtn').click(); eq(PM.help(), {open: true, step: 1});
+  key('ArrowRight'); key('ArrowRight'); eq(PM.help().step, 3, 'right arrow pages forward');
+  key('ArrowLeft'); eq(PM.help().step, 2, 'left arrow pages back');
+  eq(PM.selection(), ['A1'], 'arrows did not move the selection');
+  key('1'); key('Delete'); eq(st().wells, {}, 'number and Delete keys ignored while open');
+  $('#hBack').click(); eq(PM.help().step, 1);
+  $('#hSkip').click();
+  $('#helpBtn').click(); eq(PM.help().step, 1, 'always restarts at step 1');
+});
+test('tour pages have a title, text and picture, and the card fits the window', async () => {
+  await boot(undefined, {help: false});
+  for (let i = 1; i <= 4; i++) {
+    assert($('#hTitle').textContent.trim() && $('#hText').textContent.length > 40, `step ${i} has content`);
+    assert($('#hPic svg'), `step ${i} picture`);
+    eq($$('#hDots i.on').length, 1);
+    if (i < 4) $('#hNext').click();
+  }
+  const r = $('#help').getBoundingClientRect();
+  assert(r.width <= W.innerWidth && r.height <= W.innerHeight, 'card fits the window');
+});
+
 test('the test page never touches the real autosave', async () => {
   eq(localStorage.getItem(REAL), realBefore);
   eq(localStorage.getItem(REAL + ':calc'), realCalcBefore);
+  eq(localStorage.getItem(REAL_UI), realUiBefore);
 });
 
 /* ---------------- runner ---------------- */
@@ -624,7 +794,7 @@ test('the test page never touches the real autosave', async () => {
   const summary = `${pass === tests.length ? 'PASS' : 'FAIL'} ${pass}/${tests.length}`;
   out.innerHTML = `<b>${summary}</b>\n\n` + lines.join('\n');
   document.title = summary;
-  localStorage.removeItem(STORE); localStorage.removeItem(STORE + ':calc');
+  localStorage.removeItem(STORE); localStorage.removeItem(STORE + ':calc'); localStorage.removeItem(UI);
 })();
 </script>
 </body>
