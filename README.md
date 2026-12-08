@@ -9,7 +9,7 @@ A single-page tool for laying out cell culture plates (6, 12, 24, 48, 96 or 384 
 3. Click or drag across wells, then assign a group or type a label (optionally numbered 1, 2, 3…).
 4. Export as PNG, SVG (editable vector), PDF (via print), Excel `.xlsx` or CSV (well list), or copy the image to the clipboard. Save a `.json` to reopen and edit later.
 
-   For Excel, use the `.xlsx`: every label is stored as text, so `1/10`, `0012` or `=1+1` stay exactly as typed. Excel can change the same labels when it opens a CSV (dates, dropped zeros), and CSV labels starting with `=`, `+`, `-` or `@` get a leading `'` so spreadsheets don't run them as formulas.
+   The Excel `.xlsx` has two sheets. **Plate map** draws the plate with one cell per well: square cells sized for each plate format, filled with the group colours, labels centred (shrunk to fit small wells), row letters and column numbers, a legend with well counts, and print settings for one landscape page. **Well list** has one row per well. In both, every label is stored as text, so `1/10`, `0012` or `=1+1` stay exactly as typed. Excel can change the same labels when it opens a CSV (dates, dropped zeros), and CSV labels starting with `=`, `+`, `-` or `@` get a leading `'` so spreadsheets don't run them as formulas.
 
 A short tour opens on the first visit; **Help** reopens it.
 

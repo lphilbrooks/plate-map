@@ -918,28 +918,118 @@ function zip(files) {                                   // stored (uncompressed)
   end.setUint32(12, size, true); end.setUint32(16, off, true);
   return new Blob([...parts, ...cen, end.buffer], {type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
 }
-function xlsxFile() {
-  const [R, C] = PLATES[state.plate], gmap = new Map(state.groups.map(g => [g.id, g]));
-  const col = i => String.fromCharCode(65 + i);
-  const str = (ref, v, s) => v === '' ? '' : `<c r="${ref}" t="inlineStr"${s ? ' s="1"' : ''}><is><t xml:space="preserve">${esc(v)}</t></is></c>`;
-  const row = (n, cells) => `<row r="${n}">${cells.join('')}</row>`;
-  const rows = [row(1, ['Well', 'Row', 'Column', 'Group', 'Label', 'Colour'].map((h, i) => str(col(i) + 1, h, true)))];
-  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
-    const id = wid(r, c), w = state.wells[id] || {}, g = w.g && gmap.get(w.g), n = rows.length + 1;
-    rows.push(row(n, [str('A' + n, id), str('B' + n, rowName(r)), `<c r="C${n}"><v>${c + 1}</v></c>`,
-      str('D' + n, g ? (g.name.trim() || 'Untitled') : ''), str('E' + n, w.t || ''), str('F' + n, g ? g.color : '')]));
+/* Excel workbook with two sheets:
+   1. "Plate map": the plate drawn with cells as wells. Each plate size has its own template of column
+      width and row height (both about the same number of pixels, so wells come out square), label font
+      size, group colour fills, a legend, and print settings (landscape, one page, no gridlines).
+   2. "Well list": one row per well, like the CSV. */
+const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"', REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+const XL_TEMPLATES = {   // w: column width in characters (~7 px each + 5), h: row height in points (4/3 px), fs: label size
+  6: {w: 20, h: 110, fs: 14}, 12: {w: 16, h: 88, fs: 12}, 24: {w: 12, h: 66, fs: 11},
+  48: {w: 9.57, h: 52, fs: 10}, 96: {w: 7.71, h: 42, fs: 9}, 384: {w: 3.86, h: 22, fs: 6}
+};
+/* Excel can't both wrap and shrink text, so pick the largest font (down to 5 pt) at which a label fits its well. */
+function xlFontSize(text, T) {
+  const px = T.h * 4 / 3, inner = px - 6;
+  for (let fs = T.fs; fs > 5; fs -= 0.5) {
+    const lines = Math.max(1, Math.floor(inner / (fs * 4 / 3 * 1.25)));
+    if (!wrap(text, inner, fs * 4 / 3, lines).cut) return fs;
   }
-  const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"', REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
-  const XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+  return 5;
+}
+function xlsxFile() {
+  const [R, C] = PLATES[state.plate], T = XL_TEMPLATES[state.plate];
+  const gmap = new Map(state.groups.map(g => [g.id, g])), gi = new Map(state.groups.map((g, i) => [g.id, i]));
+  const col = i => String.fromCharCode(65 + i), last = col(C);   // column A holds the row letters, wells start at B
+  const str = (ref, v, s) => v === '' ? (s ? `<c r="${ref}" s="${s}"/>` : '') : `<c r="${ref}" t="inlineStr"${s ? ` s="${s}"` : ''}><is><t xml:space="preserve">${esc(v)}</t></is></c>`;
+  const num = (ref, v, s) => `<c r="${ref}"${s ? ` s="${s}"` : ''}><v>${v}</v></c>`;
+  const row = (n, cells, ht) => `<row r="${n}"${ht ? ` ht="${ht}" customHeight="1"` : ''}>${cells.join('')}</row>`;
+  const name = g => g.name.trim() || 'Untitled';
+
+  /* styles: fixed cellXfs first, then one per (well colour, font size) actually used */
+  const S = {bold: 1, title: 2, notes: 3, head: 4, legend: 5};
+  const argb = h => 'FF' + h.slice(1).toUpperCase();
+  const fonts = ['<font><sz val="11"/><name val="Calibri"/></font>', '<font><b/><sz val="11"/><name val="Calibri"/></font>',
+    '<font><b/><sz val="14"/><name val="Calibri"/></font>', '<font><b/><sz val="10"/><color rgb="FF777777"/><name val="Calibri"/></font>',
+    '<font><sz val="10"/><color rgb="FF555555"/><name val="Calibri"/></font>'];
+  const fills = ['<fill><patternFill patternType="none"/></fill>', '<fill><patternFill patternType="gray125"/></fill>',
+    '<fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/><bgColor indexed="64"/></patternFill></fill>',
+    ...state.groups.map(g => `<fill><patternFill patternType="solid"><fgColor rgb="${argb(g.color)}"/><bgColor indexed="64"/></patternFill></fill>`)];
+  const side = t => `<${t} style="thin"><color rgb="FFB3B3B0"/></${t}>`;
+  const borders = ['<border><left/><right/><top/><bottom/><diagonal/></border>', `<border>${['left', 'right', 'top', 'bottom'].map(side).join('')}<diagonal/></border>`];
+  const xf = (font, fill, border, align) => `<xf numFmtId="0" fontId="${font}" fillId="${fill}" borderId="${border}" xfId="0"${font ? ' applyFont="1"' : ''}${fill ? ' applyFill="1"' : ''}${border ? ' applyBorder="1"' : ''}${align ? ` applyAlignment="1"><alignment ${align}/></xf>` : '/>'}`;
+  const xfs = [xf(0, 0, 0), xf(1, 0, 0), xf(2, 0, 0, 'vertical="center"'), xf(4, 0, 0, 'vertical="top" wrapText="1"'),
+    xf(3, 0, 0, 'horizontal="center" vertical="center"'), xf(0, 0, 0, 'vertical="center"')];
+  const fontIds = new Map(), wellIds = new Map();
+  const wellStyle = (g, fs = T.fs) => {   // g: a group, or null for a white well
+    const ink = g && textOn(g.color) === '#ffffff' ? 'FFFFFFFF' : 'FF1B1B1B', fk = ink + fs;
+    if (!fontIds.has(fk)) { fontIds.set(fk, fonts.length); fonts.push(`<font><sz val="${fs}"/><color rgb="${ink}"/><name val="Calibri"/></font>`); }
+    const key = (g ? g.id : '') + '|' + fs;
+    if (!wellIds.has(key)) { wellIds.set(key, xfs.length); xfs.push(xf(fontIds.get(fk), g ? 3 + gi.get(g.id) : 2, 1, 'horizontal="center" vertical="center" wrapText="1"')); }
+    return wellIds.get(key);
+  };
+
+  /* sheet 1: the plate */
+  const rows = [], merges = [`A1:${last}1`];
+  rows.push(row(1, [str('A1', state.title.trim() || `${state.plate}-well plate`, S.title)], 24));
+  const notes = state.notes.trim();
+  if (notes) {
+    const perLine = Math.max(20, Math.floor((32 + C * (T.w * 7 + 5)) / 6.5));
+    const lines = Math.min(12, notes.split('\n').reduce((n, p) => n + Math.max(1, Math.ceil(Array.from(p).length / perLine)), 0));
+    rows.push(row(2, [str('A2', notes, S.notes)], lines * 14 + 4));
+    merges.push(`A2:${last}2`);
+  }
+  const top = notes ? 4 : 3;   // header row with the column numbers
+  rows.push(row(top, [str('A' + top, '', S.head), ...Array.from({length: C}, (_, c) => num(col(c + 1) + top, c + 1, S.head))], 18));
+  for (let r = 0; r < R; r++) {
+    const n = top + 1 + r, cells = [str('A' + n, rowName(r), S.head)];
+    for (let c = 0; c < C; c++) {
+      const w = state.wells[wid(r, c)] || {}, g = w.g && gmap.get(w.g);
+      cells.push(str(col(c + 1) + n, w.t || '', wellStyle(g || null, w.t ? xlFontSize(w.t, T) : T.fs)));
+    }
+    rows.push(row(n, cells, T.h));
+  }
+  const counts = new Map();
+  Object.values(state.wells).forEach(w => { if (w.g && gmap.has(w.g)) counts.set(w.g, (counts.get(w.g) || 0) + 1); });
+  let lastRow = top + R;
+  const used = state.groups.filter(g => counts.has(g.id));
+  if (used.length) {   // legend: a coloured swatch cell, then the group name and how many wells it has
+    lastRow += 2; rows.push(row(lastRow, [str('A' + lastRow, 'Groups', S.bold)]));
+    for (const g of used) {
+      const k = counts.get(g.id);
+      lastRow++;
+      rows.push(row(lastRow, [str('B' + lastRow, '', wellStyle(g)), str('C' + lastRow, `${name(g)} (${k} well${k > 1 ? 's' : ''})`, S.legend)], 18));
+    }
+  }
+  const cols = `<col min="1" max="1" width="4.5" customWidth="1"/><col min="2" max="${C + 1}" width="${T.w}" customWidth="1"/>`;
+  const plateSheet = `<worksheet ${NS}><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><dimension ref="A1:${last}${lastRow}"/>` +
+    `<sheetViews><sheetView showGridLines="0" workbookViewId="0" tabSelected="1"/></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>${cols}</cols>` +
+    `<sheetData>${rows.join('')}</sheetData><mergeCells count="${merges.length}">${merges.map(m => `<mergeCell ref="${m}"/>`).join('')}</mergeCells>` +
+    `<printOptions horizontalCentered="1"/><pageMargins left="0.5" right="0.5" top="0.5" bottom="0.5" header="0.3" footer="0.3"/>` +
+    `<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="1"/></worksheet>`;
+
+  /* sheet 2: well list */
+  const list = [row(1, ['Well', 'Row', 'Column', 'Group', 'Label', 'Colour'].map((h, i) => str(col(i) + 1, h, S.bold)))];
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+    const id = wid(r, c), w = state.wells[id] || {}, g = w.g && gmap.get(w.g), m = list.length + 1;
+    list.push(row(m, [str('A' + m, id), str('B' + m, rowName(r)), num('C' + m, c + 1),
+      str('D' + m, g ? name(g) : ''), str('E' + m, w.t || ''), str('F' + m, g ? g.color : '')]));
+  }
   const widths = [7, 6, 8, 24, 32, 10].map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
+  const listSheet = `<worksheet ${NS}><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${widths}</cols><sheetData>${list.join('')}</sheetData></worksheet>`;
+
+  const SHEET = 'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml';
   return zip([
     ['[Content_Types].xml', XML + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' +
-      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>'],
+      `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="${SHEET}"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="${SHEET}"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`],
     ['_rels/.rels', XML + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
-    ['xl/workbook.xml', XML + `<workbook ${NS} xmlns:r="${REL}"><sheets><sheet name="Plate map" sheetId="1" r:id="rId1"/></sheets></workbook>`],
-    ['xl/_rels/workbook.xml.rels', XML + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${REL}/styles" Target="styles.xml"/></Relationships>`],
-    ['xl/styles.xml', XML + `<styleSheet ${NS}><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
-    ['xl/worksheets/sheet1.xml', XML + `<worksheet ${NS}><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${widths}</cols><sheetData>${rows.join('')}</sheetData></worksheet>`]
+    ['xl/workbook.xml', XML + `<workbook ${NS} xmlns:r="${REL}"><sheets><sheet name="Plate map" sheetId="1" r:id="rId1"/><sheet name="Well list" sheetId="2" r:id="rId2"/></sheets></workbook>`],
+    ['xl/_rels/workbook.xml.rels', XML + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${REL}/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="${REL}/styles" Target="styles.xml"/></Relationships>`],
+    ['xl/styles.xml', XML + `<styleSheet ${NS}><fonts count="${fonts.length}">${fonts.join('')}</fonts><fills count="${fills.length}">${fills.join('')}</fills><borders count="${borders.length}">${borders.join('')}</borders>` +
+      `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${xfs.length}">${xfs.join('')}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
+    ['xl/worksheets/sheet1.xml', XML + plateSheet],
+    ['xl/worksheets/sheet2.xml', XML + listSheet]
   ]);
 }
 const jsonFile = () => JSON.stringify({app: 'plate-map', version: 1, ...state}, null, 2);

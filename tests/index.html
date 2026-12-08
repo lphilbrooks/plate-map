@@ -594,9 +594,9 @@ test('Excel export: valid .xlsx, every label kept as text, no formulas or apostr
   const blob = PM.xlsx();
   eq(blob.type, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   const f = await unzip(blob);
-  eq(Object.keys(f).sort(), ['[Content_Types].xml', '_rels/.rels', 'xl/_rels/workbook.xml.rels', 'xl/styles.xml', 'xl/workbook.xml', 'xl/worksheets/sheet1.xml']);
+  eq(Object.keys(f).sort(), ['[Content_Types].xml', '_rels/.rels', 'xl/_rels/workbook.xml.rels', 'xl/styles.xml', 'xl/workbook.xml', 'xl/worksheets/sheet1.xml', 'xl/worksheets/sheet2.xml']);
   for (const [n, x] of Object.entries(f)) assert(!new DOMParser().parseFromString(x, 'application/xml').querySelector('parsererror'), n + ' is not well-formed XML');
-  const sh = new DOMParser().parseFromString(f['xl/worksheets/sheet1.xml'], 'application/xml');
+  const sh = new DOMParser().parseFromString(f['xl/worksheets/sheet2.xml'], 'application/xml');   // the well list
   eq(sh.getElementsByTagName('row').length, 97, 'header + 96 wells');
   eq(sh.getElementsByTagName('f').length, 0, 'no formulas');
   const cell = r => { const c = [...sh.getElementsByTagName('c')].find(x => x.getAttribute('r') === r); return c && {t: c.getAttribute('t'), v: c.textContent}; };
@@ -610,7 +610,7 @@ test('Excel export: valid .xlsx, every label kept as text, no formulas or apostr
   eq(cell('F97'), {t: 'inlineStr', v: '#abcdef'});
   assert(!cell('E5'), 'empty cells are left out');
   PM.open(JSON.stringify({plate: 384, groups: [], wells: {P24: {t: 'last'}}}));
-  const big = new DOMParser().parseFromString((await unzip(PM.xlsx()))['xl/worksheets/sheet1.xml'], 'application/xml');
+  const big = new DOMParser().parseFromString((await unzip(PM.xlsx()))['xl/worksheets/sheet2.xml'], 'application/xml');
   eq(big.getElementsByTagName('row').length, 385, '384-well rows');
 });
 /* ---------------- layout, zoom, side panel ---------------- */
@@ -777,6 +777,67 @@ test('tour pages have a title, text and picture, and the card fits the window', 
   assert(r.width <= W.innerWidth && r.height <= W.innerHeight, 'card fits the window');
 });
 
+/* Reads the "Plate map" sheet back: cells by reference, with their style's fill colour and font. */
+async function plateSheet() {
+  const f = await unzip(PM.xlsx()), P = s => new DOMParser().parseFromString(f[s], 'application/xml');
+  const sh = P('xl/worksheets/sheet1.xml'), st = P('xl/styles.xml'), tag = (d, t) => [...d.getElementsByTagName(t)];
+  const fills = tag(st, 'fill'), fonts = tag(st, 'font'), xfs = tag(tag(st, 'cellXfs')[0], 'xf');
+  const cells = {};
+  for (const c of tag(sh, 'c')) {
+    const x = xfs[+(c.getAttribute('s') || 0)], fg = fills[+x.getAttribute('fillId')].getElementsByTagName('fgColor')[0];
+    const font = fonts[+x.getAttribute('fontId')], fc = font.getElementsByTagName('color')[0];
+    cells[c.getAttribute('r')] = {v: c.textContent, fill: fg ? '#' + fg.getAttribute('rgb').slice(2).toLowerCase() : null,
+      color: fc ? '#' + fc.getAttribute('rgb').slice(2).toLowerCase() : null, size: +font.getElementsByTagName('sz')[0].getAttribute('val'),
+      border: x.getAttribute('borderId') !== '0', wrap: !!x.getElementsByTagName('alignment')[0]?.getAttribute('wrapText')};
+  }
+  const rows = Object.fromEntries(tag(sh, 'row').map(r => [+r.getAttribute('r'), +r.getAttribute('ht') || 0]));
+  const colW = tag(sh, 'col').map(c => [+c.getAttribute('min'), +c.getAttribute('max'), +c.getAttribute('width')]);
+  return {f, sh, cells, rows, colW, merges: tag(sh, 'mergeCell').map(m => m.getAttribute('ref')), sheets: tag(P('xl/workbook.xml'), 'sheet').map(s => s.getAttribute('name'))};
+}
+test('Excel plate sheet: wells laid out as a plate, coloured by group, with labels and a legend', async () => {
+  await boot();
+  assert(PM.open(JSON.stringify({plate: 96, title: 'MTT <day 2>', notes: 'HeLa p12\nseeded 1e4/well',
+    groups: [{id: 'c', name: 'Control', color: '#7fb3e0'}, {id: 'd', name: 'Drug', color: '#4f7cac'}, {id: 'u', name: 'Unused', color: '#8cc084'}],
+    wells: {A1: {g: 'c', t: '=1+1'}, A2: {g: 'c'}, H12: {g: 'd', t: '10 µM'}, B3: {t: 'blank'}, B1: {g: 'c', t: 'Untreated, no medium change'}}})));
+  const {cells: x, rows, colW, merges, sheets, sh} = await plateSheet();
+  eq(sheets, ['Plate map', 'Well list'], 'plate sheet first');
+  eq(x.A1.v, 'MTT <day 2>'); assert(merges.includes('A1:M1'), 'title spans the plate');
+  eq(x.A2.v, 'HeLa p12\nseeded 1e4/well'); assert(merges.includes('A2:M2'), 'notes span the plate');
+  eq([x.B4.v, x.M4.v, x.A5.v, x.A12.v], ['1', '12', 'A', 'H'], 'column numbers along the top, row letters down the side');
+  eq(x.B5, {v: '=1+1', fill: '#7fb3e0', color: '#1b1b1b', size: 9, border: true, wrap: true}, 'A1: Control fill, label as text');
+  eq([x.C5.v, x.C5.fill], ['', '#7fb3e0'], 'A2: coloured even with no label');
+  eq([x.M12.v, x.M12.fill, x.M12.color], ['10 µM', '#4f7cac', '#ffffff'], 'H12: dark fill gets white text');
+  eq([x.D6.v, x.D6.fill, x.D6.border], ['blank', '#ffffff', true], 'B3: label without a group is a white well');
+  eq([x.E7.fill, x.E7.border], ['#ffffff', true], 'empty wells are outlined white cells');
+  let wells = 0; for (let r = 5; r <= 12; r++) for (let c = 1; c <= 12; c++) if (x[String.fromCharCode(65 + c) + r]) wells++;
+  eq(wells, 96, 'every well has a cell');
+  eq([x.A14.v, x.B15.fill, x.C15.v, x.B16.fill, x.C16.v], ['Groups', '#7fb3e0', 'Control (3 wells)', '#4f7cac', 'Drug (1 well)'], 'legend');
+  assert(!Object.values(x).some(c => c.v.startsWith('Unused')), 'unused groups are left out of the legend');
+  eq(sh.getElementsByTagName('f').length, 0, 'no formulas');
+  assert(sh.querySelector('pageSetup[orientation="landscape"][fitToWidth="1"]') && sh.querySelector('pageSetUpPr[fitToPage="1"]'), 'prints landscape on one page');
+  eq(sh.querySelector('sheetView').getAttribute('showGridLines'), '0', 'no gridlines');
+  assert(x.B6.size < 9 && x.B6.size >= 5, 'a long label gets a smaller font so it fits its well: ' + x.B6.size);
+  eq([x.B6.v, x.B6.fill], ['Untreated, no medium change', '#7fb3e0']);
+  eq(rows[5], 42); eq(colW[1], [2, 13, 7.71]);
+});
+test('Excel plate sheet: each plate size has its own template with square wells', async () => {
+  await boot();
+  for (const [n, [R, C]] of Object.entries(sizes)) {
+    $(`[data-p="${n}"]`).click();
+    const {cells, rows, colW, merges} = await plateSheet();
+    const [, max, w] = colW[1];
+    eq(max, C + 1, n + ': one column per well column');
+    const wellRows = Object.entries(rows).filter(([r, ht]) => r >= 4 && ht > 18);   // below title + header; legend rows are 18
+    eq(wellRows.length, R, n + ': one tall row per well row');
+    const pxW = Math.trunc(w * 7 + 5), pxH = wellRows[0][1] * 4 / 3;
+    assert(Math.abs(pxW - pxH) / pxW < 0.1, `${n}: wells are square (${pxW} x ${pxH.toFixed(0)} px)`);
+    const last = String.fromCharCode(65 + C) + (3 + R);
+    assert(cells[last] && cells[last].border, `${n}: last well ${last} present`);
+    assert(merges[0] === `A1:${String.fromCharCode(65 + C)}1`, n + ': title merge');
+  }
+  $('[data-p="384"]').click();
+  assert((await plateSheet()).cells.B4.size <= 7, '384-well labels use a small font');
+});
 test('the test page never touches the real autosave', async () => {
   eq(localStorage.getItem(REAL), realBefore);
   eq(localStorage.getItem(REAL + ':calc'), realCalcBefore);
